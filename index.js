@@ -1,83 +1,177 @@
+'use strict';
 const WebSocket = require('ws');
 const http = require('http');
+const crypto = require('crypto');
+
+// =====================================================================
+//  Configuration - environment variables (set them in Railway > Variables)
+// =====================================================================
+const num = (name, def) => { const v = parseInt(process.env[name], 10); return Number.isFinite(v) && v > 0 ? v : def; };
+
 const PORT = process.env.PORT || 8080;
 
-// Track global relay statistics for the dashboard
-const stats = {
-  activeHubs: 0,
-  totalCamsConnected: 0,
-  totalViewersConnected: 0,
-  bytesIn: 0,
-  bytesOut: 0,
-  startTime: Date.now()
-};
+// Roboflow. The API key is NO LONGER in the source: set ROBOFLOW_API_KEY (and rotate the old key).
+const ROBOFLOW_API_KEY = process.env.ROBOFLOW_API_KEY || '';
+const ROBOFLOW_URL = process.env.ROBOFLOW_URL ||
+  'https://serverless.roboflow.com/james-khail-gerona/workflows/swine-dectection-v5-1-rfdetr-nas-base-t1-89efa6-vswine-dectection-v5-1-rfdetr-nas-base-t1-89efa6-logic';
 
-// Store cameras and viewers mapped by pair_id
-const hubs = new Map(); // pair_id -> { camSocket: ws, viewers: Set }
-const lastInferenceTimes = new Map(); // pair_id -> timestamp for throttling AI calls
+// Browsers allowed to call /api/detect, comma separated (e.g. https://yourdomain.com). Default '*' = anyone (old behaviour).
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '*').split(',').map(s => s.trim()).filter(Boolean);
 
-// Create HTTP server for UptimeRobot health checks, status stats, and AI proxy inference
-const server = http.createServer(async (req, res) => {
-  // --- HANDLE AI INFERENCE PROXIED REQUEST FROM HOSTINGER DASHBOARD ---
-  if (req.method === 'POST' && req.url === '/api/detect') {
-    let body = '';
-    req.on('data', chunk => { body += chunk; });
-    req.on('end', async () => {
-      try {
-        const parsedBody = JSON.parse(body);
-        if (!parsedBody.image) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'No image provided' }));
-          return;
-        }
+// Shared secret for WebSocket access control. When SET, cameras need ?token= and dashboards need ?ticket=
+// (see "Access control" below). When NOT set the relay stays open exactly like before.
+const RELAY_SECRET = process.env.RELAY_SECRET || '';
+const DETECT_REQUIRE_TICKET = process.env.DETECT_REQUIRE_TICKET === '1';   // also require a viewer ticket for /api/detect
 
-        // Forward request directly to updated Roboflow NAS Serverless Workflow
-        const roboflowRes = await fetch('https://serverless.roboflow.com/james-khail-gerona/workflows/swine-dectection-v5-1-rfdetr-nas-base-t1-89efa6-vswine-dectection-v5-1-rfdetr-nas-base-t1-89efa6-logic', {
-          method: 'POST',
-          headers: { 
-            'Content-Type': 'application/json',
-            'Authorization': 'Bearer tay1gBs9qBefy5sYS2AD'
-          },
-          body: JSON.stringify({
-            inputs: {
-              "image": { "type": "base64", "value": parsedBody.image }
-            }
-          })
-        });
+// The relay also runs its own Roboflow inference on the camera stream and broadcasts "ai_predictions".
+// The dashboard calls /api/detect itself and ignores those messages, so you can switch this off: SERVER_SIDE_AI=0
+const SERVER_SIDE_AI = process.env.SERVER_SIDE_AI !== '0';
 
-        const roboflowData = await roboflowRes.json();
-        
-        res.writeHead(roboflowRes.status, { 
-          'Content-Type': 'application/json',
-          'Access-Control-Allow-Origin': '*' // Allow your Hostinger frontend
-        });
-        res.end(JSON.stringify(roboflowData));
-      } catch (err) {
-        console.error('Inference Proxy Error:', err.message);
-        res.writeHead(500, { 
-          'Content-Type': 'application/json',
-          'Access-Control-Allow-Origin': '*' 
-        });
-        res.end(JSON.stringify({ error: 'Failed to process AI inference: ' + err.message }));
-      }
+const MAX_BODY_BYTES = num('MAX_BODY_BYTES', 4 * 1024 * 1024);          // /api/detect request size cap
+const DETECT_RATE_PER_MIN = num('DETECT_RATE_PER_MIN', 120);            // per client IP
+const DETECT_TIMEOUT_MS = num('DETECT_TIMEOUT_MS', 10000);
+const AI_TIMEOUT_MS = num('AI_TIMEOUT_MS', 8000);
+const AI_INTERVAL_MS = 1500;                                            // server-side inference throttle per hub
+const HD_TIMEOUT_MS = num('HD_TIMEOUT_MS', 15000);
+const PING_INTERVAL_MS = num('PING_INTERVAL_MS', 25000);
+const MAX_FRAME_BYTES = num('MAX_FRAME_BYTES', 4 * 1024 * 1024);
+const VIEWER_BACKLOG_BYTES = num('VIEWER_BACKLOG_BYTES', 1024 * 1024);  // live frames are dropped for a viewer this far behind
+const PAIR_ID_RE = /^[A-Za-z0-9_-]{1,32}$/;
+
+// Relay statistics (kept for /stats; the live counts are computed from the hubs map)
+const counters = { bytesIn: 0, bytesOut: 0, framesDropped: 0, startTime: Date.now() };
+
+// pair_id -> { pairId, camSocket, viewers:Set, aiBusy, lastAi, hd:{pending,requesters:Set,timer} }
+const hubs = new Map();
+
+// =====================================================================
+//  Access control (only enforced when RELAY_SECRET is set)
+//    camera token : HMAC_SHA256_hex(RELAY_SECRET, "cam:" + PAIR_ID)                connect with &token=<hex>
+//    viewer ticket: "<expiryUnixSeconds>.<HMAC_SHA256_hex(RELAY_SECRET, "viewer:" + PAIR_ID + ":" + expiry)>"
+//                   issued by your backend after checking the user is bound to that hub; connect with &ticket=
+//    PAIR_ID is always the UPPER-CASE id.
+// =====================================================================
+const hmacHex = (msg) => crypto.createHmac('sha256', RELAY_SECRET).update(msg).digest('hex');
+function safeEq(a, b) {
+  const A = Buffer.from(String(a)), B = Buffer.from(String(b));
+  return A.length === B.length && crypto.timingSafeEqual(A, B);
+}
+function verifyCamToken(pairId, token) { return !!token && safeEq(token, hmacHex('cam:' + pairId)); }
+function verifyViewerTicket(pairId, ticket) {
+  if (!ticket) return false;
+  const [exp, sig] = String(ticket).split('.');
+  const expNum = Number(exp);
+  if (!sig || !Number.isFinite(expNum) || expNum < Date.now() / 1000) return false;
+  return safeEq(sig, hmacHex('viewer:' + pairId + ':' + exp));
+}
+
+// =====================================================================
+//  Helpers
+// =====================================================================
+function corsHeadersFor(origin) {
+  const h = {
+    'Access-Control-Allow-Methods': 'POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    'Access-Control-Max-Age': '600'
+  };
+  if (ALLOWED_ORIGINS.includes('*')) h['Access-Control-Allow-Origin'] = '*';
+  else if (origin && ALLOWED_ORIGINS.includes(origin)) { h['Access-Control-Allow-Origin'] = origin; h['Vary'] = 'Origin'; }
+  return h;
+}
+function sendJson(res, status, obj, origin) {
+  res.writeHead(status, Object.assign({ 'Content-Type': 'application/json' }, corsHeadersFor(origin)));
+  res.end(JSON.stringify(obj));
+}
+function clientIp(req) {
+  const xff = String(req.headers['x-forwarded-for'] || '').split(',').map(s => s.trim()).filter(Boolean);
+  return xff.length ? xff[xff.length - 1] : (req.socket && req.socket.remoteAddress) || 'unknown';   // rightmost = added by the platform proxy
+}
+const detectHits = new Map();
+function rateLimited(ip) {
+  const now = Date.now();
+  const recent = (detectHits.get(ip) || []).filter(t => now - t < 60000);
+  if (recent.length >= DETECT_RATE_PER_MIN) { detectHits.set(ip, recent); return true; }
+  recent.push(now); detectHits.set(ip, recent); return false;
+}
+setInterval(() => { const now = Date.now(); for (const [ip, arr] of detectHits) { if (!arr.some(t => now - t < 60000)) detectHits.delete(ip); } }, 60000).unref();
+
+async function callRoboflow(imageValue, timeoutMs) {
+  if (typeof fetch !== 'function') throw new Error('global fetch missing (Node 18+ required)');
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const r = await fetch(ROBOFLOW_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + ROBOFLOW_API_KEY },
+      body: JSON.stringify({ inputs: { 'image': { 'type': 'base64', 'value': imageValue } } }),
+      signal: ctrl.signal
     });
-    return;
-  }
+    return { status: r.status, data: await r.json() };
+  } finally { clearTimeout(timer); }
+}
 
-  // --- HANDLE CORS PREFLIGHT OPTIONS ---
-  if (req.method === 'OPTIONS' && req.url === '/api/detect') {
-    res.writeHead(200, {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'POST, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization'
-    });
-    res.end();
-    return;
+function computeStats() {
+  let cams = 0, viewers = 0;
+  for (const h of hubs.values()) {
+    if (h.camSocket && h.camSocket.readyState === WebSocket.OPEN) cams++;
+    viewers += h.viewers.size;
   }
+  return {
+    activeHubs: hubs.size, totalCamsConnected: cams, totalViewersConnected: viewers,
+    bytesIn: counters.bytesIn, bytesOut: counters.bytesOut, framesDropped: counters.framesDropped,
+    startTime: counters.startTime, uptimeSec: Math.round((Date.now() - counters.startTime) / 1000)
+  };
+}
 
-  if (req.method === 'GET' && (req.url === '/' || req.url === '/index.html')) {
-    res.writeHead(200, { 'Content-Type': 'text/html' });
-    res.end(`
+// =====================================================================
+//  HTTP: health check, stats page, AI proxy
+// =====================================================================
+function handleDetect(req, res) {
+  const origin = req.headers.origin;
+
+  if (req.method === 'OPTIONS') { res.writeHead(200, corsHeadersFor(origin)); res.end(); return; }
+
+  if (!ALLOWED_ORIGINS.includes('*') && !(origin && ALLOWED_ORIGINS.includes(origin))) {
+    sendJson(res, 403, { error: 'Origin not allowed' }, origin); req.resume(); return;
+  }
+  if (rateLimited(clientIp(req))) { sendJson(res, 429, { error: 'Too many requests' }, origin); req.resume(); return; }
+
+  const chunks = []; let received = 0, tooLarge = false;
+  req.on('data', chunk => {
+    received += chunk.length;
+    if (received > MAX_BODY_BYTES) {
+      tooLarge = true;                                   // stop buffering, just drain so the client receives our answer
+      if (received > MAX_BODY_BYTES * 4) req.destroy();
+      return;
+    }
+    chunks.push(chunk);
+  });
+  req.on('error', () => {});
+  req.on('end', async () => {
+    if (tooLarge) { sendJson(res, 413, { error: 'Image too large' }, origin); return; }
+    let parsed;
+    try { parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
+    catch (e) { sendJson(res, 400, { error: 'Invalid JSON body' }, origin); return; }
+    if (!parsed || typeof parsed.image !== 'string' || !parsed.image) { sendJson(res, 400, { error: 'No image provided' }, origin); return; }
+
+    if (RELAY_SECRET && DETECT_REQUIRE_TICKET) {
+      const pid = PAIR_ID_RE.test(String(parsed.pair_id || '')) ? String(parsed.pair_id).toUpperCase() : '';
+      if (!pid || !verifyViewerTicket(pid, parsed.ticket)) { sendJson(res, 401, { error: 'Unauthorized' }, origin); return; }
+    }
+    if (!ROBOFLOW_API_KEY) { sendJson(res, 503, { error: 'AI not configured on the relay (ROBOFLOW_API_KEY is not set)' }, origin); return; }
+
+    try {
+      const out = await callRoboflow(parsed.image, DETECT_TIMEOUT_MS);
+      sendJson(res, out.status, out.data, origin);
+    } catch (err) {
+      console.error('Inference Proxy Error:', err.message);
+      if (err.name === 'AbortError') sendJson(res, 504, { error: 'AI service timed out' }, origin);
+      else sendJson(res, 502, { error: 'AI service error' }, origin);
+    }
+  });
+}
+
+const DASHBOARD_HTML = `
       <!DOCTYPE html>
       <html lang="en" class="h-full bg-[#080c14]">
       <head>
@@ -137,216 +231,228 @@ const server = http.createServer(async (req, res) => {
           </main>
       </body>
       </html>
-    `);
-  } else if (req.method === 'GET' && req.url === '/stats') {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify(stats));
+    `;
+
+const server = http.createServer((req, res) => {
+  const path = (req.url || '').split('?')[0];
+
+  if (path === '/api/detect' && (req.method === 'POST' || req.method === 'OPTIONS')) { handleDetect(req, res); return; }
+
+  if (req.method === 'GET' && (path === '/' || path === '/index.html')) {
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end(DASHBOARD_HTML);
+  } else if (req.method === 'GET' && path === '/stats') {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify(computeStats()));
   } else {
     res.writeHead(200, { 'Content-Type': 'text/plain' });
-    res.end('E-Baboyan Relay Server is up and running v1.0\n');
+    res.end('E-Baboyan Relay Server is up and running v1.1\n');
   }
 });
 
-// Attach WebSocket Server
-const wss = new WebSocket.Server({ server });
+// =====================================================================
+//  WebSocket relay
+// =====================================================================
+const wss = new WebSocket.Server({ server, maxPayload: MAX_FRAME_BYTES, perMessageDeflate: false });
 
-function heartbeat() {
-  this.isAlive = true;
+const camOpen = (hub) => !!(hub.camSocket && hub.camSocket.readyState === WebSocket.OPEN);
+function safeSend(ws, obj) { if (ws.readyState === WebSocket.OPEN) { try { ws.send(JSON.stringify(obj)); } catch (e) { /* socket closing */ } } }
+function heartbeat() { this.isAlive = true; }
+
+function clearHd(hub) {
+  if (hub.hd.timer) clearTimeout(hub.hd.timer);
+  hub.hd.timer = null; hub.hd.pending = false; hub.hd.requesters.clear();
+}
+function failHd(hub, message) {
+  const targets = Array.from(hub.hd.requesters);
+  clearHd(hub);
+  targets.forEach(v => safeSend(v, { type: 'hd_error', message }));
+}
+
+function sendFrame(viewer, frameBuffer, isHd) {
+  if (viewer.readyState !== WebSocket.OPEN) return;
+  // A viewer that cannot keep up (phone on a weak link) must not make the relay buffer frames without limit:
+  // live frames are dropped for it, HD captures are always sent.
+  if (!isHd && viewer.bufferedAmount > VIEWER_BACKLOG_BYTES) { counters.framesDropped++; return; }
+  viewer.send(frameBuffer, { binary: true }, (err) => { if (err) console.error('[!] Send error:', err.message); });
+  counters.bytesOut += frameBuffer.length;
+}
+
+function maybeRunServerAi(hub, jpegBuffer) {
+  if (!SERVER_SIDE_AI || !ROBOFLOW_API_KEY || hub.viewers.size === 0 || hub.aiBusy) return;
+  const now = Date.now();
+  if (now - hub.lastAi < AI_INTERVAL_MS) return;
+  hub.lastAi = now; hub.aiBusy = true;
+  // Fire and forget: the video must never wait for Roboflow.
+  callRoboflow(jpegBuffer.toString('base64'), AI_TIMEOUT_MS)
+    .then(({ data }) => { for (const v of hub.viewers) safeSend(v, { type: 'ai_predictions', predictions: data }); })
+    .catch(err => console.error('[!] Server-side Intercept Inference Error:', err.message))
+    .finally(() => { hub.aiBusy = false; });
+}
+
+function handleCamFrame(hub, frameBuffer) {
+  counters.bytesIn += frameBuffer.length;
+  if (frameBuffer.length < 2) return;
+
+  let frameType = frameBuffer[0];
+  let jpegBuffer = frameBuffer.subarray(1);
+  // Untagged raw JPEG (0xFF 0xD8) from firmware that does not tag frames yet
+  if (frameBuffer[0] === 0xFF && frameBuffer[1] === 0xD8) { frameType = 0x01; jpegBuffer = frameBuffer; }
+
+  if (frameType === 0x02) {
+    // HD capture: only the viewer(s) that asked for it (if nobody did, behave as before and send to all)
+    const targets = hub.hd.requesters.size ? Array.from(hub.hd.requesters) : Array.from(hub.viewers);
+    clearHd(hub);
+    targets.forEach(v => sendFrame(v, frameBuffer, true));
+    return;
+  }
+  if (frameType === 0x01) maybeRunServerAi(hub, jpegBuffer);
+  for (const viewer of hub.viewers) sendFrame(viewer, frameBuffer, false);
+}
+
+function handleCamText(hub, data) {
+  // Text from the camera is never video. A camera can report a failed HD capture as {"type":"hd_error","message":"..."}.
+  let msg; try { msg = JSON.parse(String(data)); } catch (e) { return; }
+  if (msg && msg.type === 'hd_error') failHd(hub, msg.message || 'HD capture failed on the camera.');
+}
+
+function handleViewerCommand(hub, ws, data) {
+  const text = typeof data === 'string' ? data : data.toString();
+  if (text.length > 1024) return;
+  let msg;
+  try { msg = JSON.parse(text); } catch (err) { console.error('[!] Invalid JSON command from viewer:', err.message); return; }
+  if (!msg || msg.type !== 'CAPTURE_HD') return;
+
+  if (!camOpen(hub)) {
+    safeSend(ws, { type: 'hd_error', message: 'Camera is offline or not connected to relay.' });
+    return;
+  }
+  hub.hd.requesters.add(ws);
+  if (hub.hd.pending) return;                    // a capture is already running: this viewer receives the same frame
+  hub.hd.pending = true;
+  hub.camSocket.send('CAPTURE_HD');
+  hub.hd.timer = setTimeout(() => failHd(hub, 'HD capture timed out.'), HD_TIMEOUT_MS);
+  console.log(`[->] Sent CAPTURE_HD command to camera for Hub: ${hub.pairId}`);
 }
 
 wss.on('connection', (ws, req) => {
   ws.isAlive = true;
   ws.on('pong', heartbeat);
+  ws.on('error', (err) => { console.error('[!] WebSocket error:', err.message); });
 
-  const urlParams = new URLSearchParams(req.url.split('?')[1]);
-  const role = urlParams.get('role');
-  const rawPairId = urlParams.get('pair_id');
+  let params;
+  try { params = new URL(req.url || '/', 'http://relay').searchParams; } catch (e) { ws.close(1008, 'bad url'); return; }
+  const role = params.get('role') === 'cam' ? 'cam' : 'viewer';          // anything that is not "cam" is a viewer (as before)
+  const rawPairId = params.get('pair_id');
+  if (!rawPairId || !PAIR_ID_RE.test(rawPairId)) { ws.close(1008, 'invalid pair_id'); return; }
 
-  if (!rawPairId) {
-    ws.close();
-    return;
-  }
-  
   // Force uppercase to prevent duplicate ghosts (e.g., 'hub-1' vs 'HUB-1')
-  const pairId = rawPairId.toUpperCase(); 
+  const pairId = rawPairId.toUpperCase();
+
+  if (RELAY_SECRET) {
+    const ok = role === 'cam' ? verifyCamToken(pairId, params.get('token')) : verifyViewerTicket(pairId, params.get('ticket'));
+    if (!ok) { console.log(`[!] Rejected ${role} for Hub ${pairId}: bad or missing credentials`); ws.close(1008, 'unauthorized'); return; }
+  }
 
   if (!hubs.has(pairId)) {
-    hubs.set(pairId, { camSocket: null, viewers: new Set() });
+    hubs.set(pairId, { pairId, camSocket: null, viewers: new Set(), aiBusy: false, lastAi: 0, hd: { pending: false, requesters: new Set(), timer: null } });
   }
   const hub = hubs.get(pairId);
+  ws.role = role;
 
   if (role === 'cam') {
     if (hub.camSocket && hub.camSocket !== ws) {
-      hub.camSocket.terminate();
+      const oldCam = hub.camSocket;
+      if (hub.hd.pending) failHd(hub, 'Camera reconnected, please try again.');
+      oldCam.terminate();                        // its close event is ignored below (it is no longer hub.camSocket)
     }
     hub.camSocket = ws;
-    stats.totalCamsConnected = 1;
-    stats.activeHubs = hubs.size;
     console.log(`[+] ESP32-CAM Connected for Hub: ${pairId}`);
-    
-    if (hub.viewers.size > 0 && hub.camSocket.readyState === WebSocket.OPEN) {
-      hub.camSocket.send("START_STREAM");
-    }
 
-    for (const viewer of hub.viewers) {
-      if (viewer.readyState === WebSocket.OPEN) {
-        viewer.send(JSON.stringify({ status: 'cam_online' }));
-      }
-    }
+    if (hub.viewers.size > 0 && camOpen(hub)) hub.camSocket.send('START_STREAM');
+    for (const viewer of hub.viewers) safeSend(viewer, { status: 'cam_online' });
   } else {
     hub.viewers.add(ws);
-    stats.totalViewersConnected = hub.viewers.size;
     console.log(`[+] Dashboard Viewer Connected for Hub: ${pairId}`);
-    
-    if (hub.viewers.size === 1 && hub.camSocket && hub.camSocket.readyState === WebSocket.OPEN) {
-      hub.camSocket.send("START_STREAM");
+
+    if (hub.viewers.size === 1 && camOpen(hub)) {
+      hub.camSocket.send('START_STREAM');
       console.log(`[->] Sent START_STREAM to camera for Hub: ${pairId}`);
     }
-
-    ws.send(JSON.stringify({ status: hub.camSocket ? 'cam_online' : 'cam_offline' }));
+    safeSend(ws, { status: camOpen(hub) ? 'cam_online' : 'cam_offline' });
   }
 
-  // Handle commands from viewers and binary data routing from ESP32-CAM
-  ws.on('message', async (data, isBinary) => {
-    // --- A. COMMANDS FROM DASHBOARD VIEWER TO CAMERA ---
-    if (ws !== hub.camSocket && !isBinary) {
-      try {
-        const msg = JSON.parse(data.toString());
-        if (msg.type === 'CAPTURE_HD') {
-          if (hub.camSocket && hub.camSocket.readyState === WebSocket.OPEN) {
-            hub.camSocket.send('CAPTURE_HD');
-            console.log(`[->] Sent CAPTURE_HD command to camera for Hub: ${pairId}`);
-          } else {
-            ws.send(JSON.stringify({
-              type: 'hd_error',
-              message: 'Camera is offline or not connected to relay.'
-            }));
-          }
-        }
-      } catch (err) {
-        console.error('[!] Invalid JSON command from viewer:', err.message);
-      }
+  ws.on('message', (data, isBinary) => {
+    // ws >= 8 passes isBinary; older versions deliver text as a string
+    const binary = (typeof isBinary === 'boolean') ? isBinary : (typeof data !== 'string');
+
+    if (ws.role === 'cam') {
+      if (hub.camSocket !== ws) return;          // a superseded camera socket
+      if (!binary) { handleCamText(hub, data); return; }
+      handleCamFrame(hub, Buffer.isBuffer(data) ? data : Buffer.from(data));
       return;
     }
-
-    // --- B. BINARY FRAMES FROM ESP32-CAM TO VIEWERS ---
-    if (ws === hub.camSocket) {
-      const frameBuffer = Buffer.from(data);
-      stats.bytesIn += frameBuffer.length;
-      if (frameBuffer.length < 2) return;
-
-      let frameType = frameBuffer[0];
-      let jpegBuffer = frameBuffer.subarray(1);
-
-      // Fallback if untagged raw JPEG (0xFF 0xD8) is sent before firmware tag update
-      if (frameBuffer[0] === 0xFF && frameBuffer[1] === 0xD8) {
-        frameType = 0x01;
-        jpegBuffer = frameBuffer;
-      }
-
-      // Run throttled Roboflow AI inference only on normal stream frames (0x01)
-      if (frameType === 0x01) {
-        const now = Date.now();
-        const lastInference = lastInferenceTimes.get(pairId) || 0;
-        
-        if (now - lastInference > 1500) { // Throttle: run AI inference every 1.5 seconds
-          lastInferenceTimes.set(pairId, now);
-          
-          try {
-            const base64Image = jpegBuffer.toString('base64');
-
-            // Forward request directly to updated Roboflow Serverless Workflow API
-            const roboflowRes = await fetch('https://serverless.roboflow.com/james-khail-gerona/workflows/swine-dectection-v5-1-rfdetr-nas-base-t1-89efa6-vswine-dectection-v5-1-rfdetr-nas-base-t1-89efa6-logic', {
-              method: 'POST',
-              headers: { 
-                'Content-Type': 'application/json',
-                'Authorization': 'Bearer tay1gBs9qBefy5sYS2AD'
-              },
-              body: JSON.stringify({
-                inputs: {
-                  "image": { "type": "base64", "value": base64Image }
-                }
-              })
-            });
-
-            const roboflowData = await roboflowRes.json();
-
-            // Broadcast the AI bounding box results to all connected dashboard viewers
-            for (const viewer of hub.viewers) {
-              if (viewer.readyState === WebSocket.OPEN) {
-                viewer.send(JSON.stringify({
-                  type: 'ai_predictions',
-                  predictions: roboflowData
-                }));
-              }
-            }
-          } catch (err) {
-            console.error('[!] Server-side Intercept Inference Error:', err.message);
-          }
-        }
-      }
-
-      // Forward binary frame (0x01 stream or 0x02 single HD capture) to viewers
-      for (const viewer of hub.viewers) {
-        if (viewer.readyState === WebSocket.OPEN) {
-          viewer.send(frameBuffer, { binary: true }, (err) => {
-            if (err) console.error('[!] Send error:', err.message);
-          });
-          stats.bytesOut += frameBuffer.length;
-        }
-      }
-    }
+    if (binary) return;                          // viewers only send JSON commands
+    handleViewerCommand(hub, ws, data);
   });
 
   ws.on('close', () => {
-    if (ws === hub.camSocket) {
+    if (ws.role === 'cam') {
+      if (hub.camSocket !== ws) return;          // superseded socket: its replacement is already in place
       hub.camSocket = null;
-      stats.totalCamsConnected = 0;
+      failHd(hub, 'Camera disconnected.');
       console.log(`[-] ESP32-CAM Disconnected for Hub: ${pairId}`);
-      for (const viewer of hub.viewers) {
-        if (viewer.readyState === WebSocket.OPEN) {
-          viewer.send(JSON.stringify({ status: 'cam_offline' }));
-        }
-      }
+      for (const viewer of hub.viewers) safeSend(viewer, { status: 'cam_offline' });
     } else {
       hub.viewers.delete(ws);
-      stats.totalViewersConnected = hub.viewers.size;
+      hub.hd.requesters.delete(ws);
       console.log(`[-] Viewer Disconnected from Hub: ${pairId}`);
-
-      if (hub.viewers.size === 0 && hub.camSocket && hub.camSocket.readyState === WebSocket.OPEN) {
-        hub.camSocket.send("STOP_STREAM");
-        console.log(`[->] Sent STOP_STREAM to camera for Hub: ${pairId}`);
+      if (hub.viewers.size === 0) {
+        clearHd(hub);
+        if (camOpen(hub)) {
+          hub.camSocket.send('STOP_STREAM');
+          console.log(`[->] Sent STOP_STREAM to camera for Hub: ${pairId}`);
+        }
       }
     }
 
     // Delete the hub from memory if it is completely empty
-    if (!hub.camSocket && hub.viewers.size === 0) {
+    if (!hub.camSocket && hub.viewers.size === 0 && hubs.get(pairId) === hub) {
+      clearHd(hub);
       hubs.delete(pairId);
       console.log(`[!] Hub ${pairId} is completely empty. Removed from memory.`);
     }
-
-    // Update active hubs stat accurately
-    stats.activeHubs = hubs.size;
-  });
-
-  ws.on('error', (err) => {
-    console.error('[!] WebSocket error:', err.message);
   });
 });
 
-// Periodic ping interval to keep Render/Railway sockets active and drop dead connections
+// Periodic ping to keep Render/Railway sockets alive and drop dead connections
 const interval = setInterval(() => {
   wss.clients.forEach((ws) => {
     if (ws.isAlive === false) return ws.terminate();
     ws.isAlive = false;
-    ws.ping(() => {});
+    ws.ping();
   });
-}, 25000);
+}, PING_INTERVAL_MS);
+wss.on('close', () => { clearInterval(interval); });
 
-wss.on('close', () => {
+// =====================================================================
+//  Process safety
+// =====================================================================
+function shutdown(signal) {
+  console.log(`[!] ${signal} received: closing connections`);
   clearInterval(interval);
-});
+  wss.clients.forEach(c => { try { c.close(1001, 'server restarting'); } catch (e) {} });
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 5000).unref();
+}
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('unhandledRejection', (err) => { console.error('[!] Unhandled rejection:', err && err.message || err); });
+process.on('uncaughtException', (err) => { console.error('[!] Uncaught exception:', err); process.exit(1); });   // let the platform restart a clean process
 
 server.listen(PORT, () => {
   console.log(`HTTP and WebSocket Relay Server running on port ${PORT}`);
+  if (!RELAY_SECRET) console.log('[!] RELAY_SECRET is not set: cameras and dashboards are NOT authenticated (anyone knowing a pair_id can view or replace a camera).');
+  if (!ROBOFLOW_API_KEY) console.log('[!] ROBOFLOW_API_KEY is not set: AI detection is disabled until it is.');
+  if (!ALLOWED_ORIGINS.includes('*')) console.log('[i] /api/detect restricted to origins: ' + ALLOWED_ORIGINS.join(', '));
 });
