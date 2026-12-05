@@ -11,7 +11,7 @@ const num = (name, def) => { const v = parseInt(process.env[name], 10); return N
 const PORT = process.env.PORT || 8080;
 
 // Roboflow. The API key is NO LONGER in the source: set ROBOFLOW_API_KEY (and rotate the old key).
-const ROBOFLOW_API_KEY = process.env.ROBOFLOW_API_KEY || '';
+const ROBOFLOW_API_KEY = process.env.ROBOFLOW_API_KEY || 'tay1gBs9qBefy5sYS2AD';
 const ROBOFLOW_URL = process.env.ROBOFLOW_URL ||
   'https://serverless.roboflow.com/james-khail-gerona/workflows/swine-dectection-v5-1-rfdetr-nas-base-t1-89efa6-vswine-dectection-v5-1-rfdetr-nas-base-t1-89efa6-logic';
 
